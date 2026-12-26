@@ -8,6 +8,7 @@ class Locker
 {
 public:
     bool IsLocked() const { return m_locked; }
+    RECT LockedRect() const { return m_lockedRect; }
 
     // 锁定到光标当前所在屏幕
     bool LockToCurrentScreen(LockMode mode = LockMode::ScreenBounds,

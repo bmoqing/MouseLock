@@ -21,6 +21,8 @@
 #include "error_helpers.h"
 #include "window_actions.h"
 #include "lock_position_picker.h"
+#include "dpi_helpers.h"
+#include "pointer_input_policy.h"
 
 // ---------------- 全局应用状态 ----------------
 namespace
@@ -91,11 +93,69 @@ namespace
     constexpr UINT kMsgToggleLock = WM_APP + 5;
     constexpr UINT kMsgRestoreMain = WM_APP + 6;
     constexpr UINT kMsgBeginLockPositionPick = WM_APP + 7;
+    constexpr UINT kMsgPenInputYield = WM_APP + 8;
+    constexpr UINT kMsgPenInputResume = WM_APP + 9;
     std::atomic_bool g_mouseRevalidatePosted{ false };
     std::atomic_long g_lastMouseX{ 0 };
     std::atomic_long g_lastMouseY{ 0 };
     std::atomic_bool g_lastMousePositionValid{ false };
     std::atomic_uint g_mousePositionSequence{ 0 };
+    std::atomic_bool g_penInputActive{ false };
+    std::atomic_bool g_penYieldPosted{ false };
+    std::atomic_bool g_penResumePosted{ false };
+    std::atomic_bool g_lockActiveForHook{ false };
+    std::atomic<ULONGLONG> g_lastPenInputTick{ 0 };
+    std::atomic_long g_lastPhysicalMouseX{ 0 };
+    std::atomic_long g_lastPhysicalMouseY{ 0 };
+    std::atomic_bool g_lastPhysicalMouseValid{ false };
+    mouse_lock::PenInputYieldTracker g_penYieldTracker;
+    bool g_rawInputMouseRegistered = false;
+    bool g_hasSavedLockBeforePen = false;
+    RECT g_savedLockRectBeforePen{};
+    POINT g_savedMousePosBeforePen{};
+
+    void SyncHookLockFlag()
+    {
+        g_lockActiveForHook.store(g_locker.IsLocked(), std::memory_order_release);
+    }
+
+    bool UnlockCursor()
+    {
+        bool ok = g_locker.Unlock();
+        SyncHookLockFlag();
+        return ok;
+    }
+
+    void RequestPenInputYield()
+    {
+        if (!g_hwnd)
+            return;
+
+        bool expected = false;
+        if (!g_penYieldPosted.compare_exchange_strong(expected, true))
+            return;
+        if (!PostMessageW(g_hwnd, kMsgPenInputYield, 0, 0))
+            g_penYieldPosted.store(false);
+    }
+
+    void RequestPenInputResume()
+    {
+        if (!g_hwnd)
+            return;
+
+        bool expected = false;
+        if (!g_penResumePosted.compare_exchange_strong(expected, true))
+            return;
+        if (!PostMessageW(g_hwnd, kMsgPenInputResume, 0, 0))
+            g_penResumePosted.store(false);
+    }
+
+    void ClearPenInputYield()
+    {
+        g_penYieldTracker.Reset();
+        g_penInputActive.store(false, std::memory_order_release);
+        g_hasSavedLockBeforePen = false;
+    }
 
     void RequestMouseRevalidate()
     {
@@ -197,27 +257,103 @@ namespace
 
     bool LockToCurrentConfiguredScreen()
     {
-        if (g_lockPositionPickerActive.load(std::memory_order_acquire))
+        if (g_lockPositionPickerActive.load(std::memory_order_acquire) ||
+            g_penInputActive.load(std::memory_order_acquire))
             return false;
-        return g_locker.LockToCurrentScreen(g_cfg.lockMode, g_cfg.lockPoint);
+        bool ok = g_locker.LockToCurrentScreen(g_cfg.lockMode, g_cfg.lockPoint);
+        SyncHookLockFlag();
+        return ok;
     }
 
     bool LockToConfiguredScreenAt(int x, int y)
     {
-        if (g_lockPositionPickerActive.load(std::memory_order_acquire))
+        if (g_lockPositionPickerActive.load(std::memory_order_acquire) ||
+            g_penInputActive.load(std::memory_order_acquire))
             return false;
-        return g_locker.LockToScreenAt(x, y, g_cfg.lockMode, g_cfg.lockPoint);
+        bool ok = g_locker.LockToScreenAt(x, y, g_cfg.lockMode, g_cfg.lockPoint);
+        SyncHookLockFlag();
+        return ok;
     }
 
     void RestoreConfiguredLock()
     {
         if (!g_enabled || g_unlockedByHold ||
-            g_lockPositionPickerActive.load(std::memory_order_acquire))
+            g_lockPositionPickerActive.load(std::memory_order_acquire) ||
+            g_penInputActive.load(std::memory_order_acquire))
             return;
         if (g_cfg.foregroundBinding)
             RequestForegroundRefresh();
         else
             LockToCurrentConfiguredScreen();
+    }
+
+    void BeginPenInputYield(ULONGLONG nowTick)
+    {
+        const bool entered = g_penYieldTracker.OnPenInput(nowTick);
+        g_lastPenInputTick.store(nowTick, std::memory_order_release);
+        g_penInputActive.store(true, std::memory_order_release);
+
+        if (entered && g_enabled && !g_unlockedByHold &&
+            !g_lockPositionPickerActive.load(std::memory_order_acquire))
+        {
+            if (g_locker.IsLocked())
+            {
+                g_hasSavedLockBeforePen = true;
+                g_savedLockRectBeforePen = g_locker.LockedRect();
+                if (g_lastPhysicalMouseValid.load(std::memory_order_acquire))
+                {
+                    POINT lastPos{
+                        static_cast<LONG>(g_lastPhysicalMouseX.load(std::memory_order_relaxed)),
+                        static_cast<LONG>(g_lastPhysicalMouseY.load(std::memory_order_relaxed))
+                    };
+                    g_savedMousePosBeforePen = mouse_lock::ClampPointToRect(
+                        lastPos, g_savedLockRectBeforePen);
+                }
+                else
+                {
+                    g_savedMousePosBeforePen = {
+                        g_savedLockRectBeforePen.left +
+                            (g_savedLockRectBeforePen.right - g_savedLockRectBeforePen.left) / 2,
+                        g_savedLockRectBeforePen.top +
+                            (g_savedLockRectBeforePen.bottom - g_savedLockRectBeforePen.top) / 2
+                    };
+                }
+            }
+            UnlockCursor();
+            LOG_INFO(L"检测到数位笔/触控输入，已临时释放鼠标锁定");
+        }
+        else if (g_locker.IsLocked())
+        {
+            UnlockCursor();
+        }
+    }
+
+    void EndPenInputYield()
+    {
+        const bool hadSavedLock = g_hasSavedLockBeforePen;
+        const POINT savedPos = g_savedMousePosBeforePen;
+        ClearPenInputYield();
+
+        if (!g_enabled || g_unlockedByHold ||
+            g_lockPositionPickerActive.load(std::memory_order_acquire))
+            return;
+
+        LOG_INFO(L"检测到物理鼠标输入，恢复鼠标锁定");
+        if (g_cfg.foregroundBinding)
+        {
+            RequestForegroundRefresh();
+        }
+        else if (hadSavedLock)
+        {
+            if (g_cfg.lockMode == LockMode::ScreenBounds)
+                SetCursorPos(savedPos.x, savedPos.y);
+            if (!LockToConfiguredScreenAt(savedPos.x, savedPos.y))
+                LockToCurrentConfiguredScreen();
+        }
+        else
+        {
+            LockToCurrentConfiguredScreen();
+        }
     }
 
     void FinishLockPositionPick(bool selected, POINT point)
@@ -262,7 +398,7 @@ namespace
         if (g_lockPositionPickerActive.exchange(true, std::memory_order_acq_rel))
             return;
 
-        if (g_locker.IsLocked() && !g_locker.Unlock())
+        if (g_locker.IsLocked() && !UnlockCursor())
         {
             g_lockPositionPickerActive.store(false, std::memory_order_release);
             MessageBoxW(g_hwnd, L"暂时解除鼠标锁定失败，无法选择位置。",
@@ -288,7 +424,7 @@ namespace
         {
             if (g_enabled)
             {
-                if (g_locker.Unlock())
+                if (UnlockCursor())
                 {
                     g_unlockedByHold = true;
                     LOG_INFO(L"快捷键: 临时解锁（长按中）");
@@ -303,7 +439,7 @@ namespace
         {
             g_unlockedByHold = false;
             LOG_INFO(L"快捷键: 恢复锁定（释放长按）");
-            if (g_enabled)
+            if (g_enabled && !g_penInputActive.load(std::memory_order_acquire))
             {
                 if (g_cfg.foregroundBinding)
                     RequestForegroundRefresh();
@@ -381,7 +517,8 @@ namespace
     void ApplyForegroundBinding(HWND hwnd)
     {
         if (!g_enabled || g_unlockedByHold ||
-            g_lockPositionPickerActive.load(std::memory_order_acquire))
+            g_lockPositionPickerActive.load(std::memory_order_acquire) ||
+            g_penInputActive.load(std::memory_order_acquire))
             return;
         if (!g_cfg.foregroundBinding)
         {
@@ -393,7 +530,7 @@ namespace
             g_boundWindows.empty() && g_boundProcesses.empty())
         {
             g_bindingMatched = false;
-            g_locker.Unlock();
+            UnlockCursor();
             return;
         }
         // 仅允许把当前稳定采样到的真实前台窗口用于绑定。
@@ -404,7 +541,7 @@ namespace
             g_bindingMatched = false;
             g_foregroundRefreshRequested = true;
             g_foregroundTransitionPending = true;
-            g_locker.Unlock();
+            UnlockCursor();
             return;
         }
 
@@ -426,7 +563,7 @@ namespace
 
         if (!g_bindingMatched)
         {
-            g_locker.Unlock();
+            UnlockCursor();
             return;
         }
 
@@ -436,7 +573,7 @@ namespace
         if (!monitor || !CheckWin32Warn(GetMonitorInfoW(monitor, &monitorInfo), L"GetMonitorInfoW"))
         {
             g_bindingMatched = false;
-            g_locker.Unlock();
+            UnlockCursor();
             return;
         }
 
@@ -445,7 +582,7 @@ namespace
         if (!CheckWin32Warn(GetCursorPos(&cursorPos), L"GetCursorPos"))
         {
             g_bindingMatched = false;
-            g_locker.Unlock();
+            UnlockCursor();
             return;
         }
         HMONITOR cursorMonitor = MonitorFromPoint(cursorPos, MONITOR_DEFAULTTONEAREST);
@@ -453,7 +590,7 @@ namespace
         // 只有当鼠标已经在目标屏幕上时才锁定，否则保持解锁状态
         if (cursorMonitor != monitor)
         {
-            g_locker.Unlock();
+            UnlockCursor();
             return;
         }
 
@@ -467,13 +604,14 @@ namespace
         {
             g_bindingMatched = false;
             LOG_WARN(L"锁定失败: 无法锁定到绑定窗口所在屏幕");
-            g_locker.Unlock();
+            UnlockCursor();
         }
     }
 
     void ReconcileForegroundWindow()
     {
-        if (g_lockPositionPickerActive.load(std::memory_order_acquire))
+        if (g_lockPositionPickerActive.load(std::memory_order_acquire) ||
+            g_penInputActive.load(std::memory_order_acquire))
             return;
         if (g_moveSizeInProgress && g_moveSizeWindow && !IsWindow(g_moveSizeWindow))
         {
@@ -487,7 +625,7 @@ namespace
         {
             g_bindingMatched = false;
             if (g_locker.IsLocked())
-                g_locker.Unlock();
+                UnlockCursor();
             return;
         }
 
@@ -502,7 +640,7 @@ namespace
             {
                 g_foregroundTransitionPending = true;
                 g_bindingMatched = false;
-                g_locker.Unlock();
+                UnlockCursor();
             }
             return;
         }
@@ -531,7 +669,7 @@ namespace
         g_pendingForegroundSamples = 0;
         g_bindingMatched = false;
         if (g_cfg.foregroundBinding)
-            g_locker.Unlock();
+            UnlockCursor();
     }
 
     void ReassertLock()
@@ -539,6 +677,7 @@ namespace
         // 前台绑定模式只能由 ReconcileForegroundWindow 使用稳定的当前前台窗口重锁，
         // 这里不能回退到可能已经失焦或销毁的 g_lastForegroundWindow。
         if (!g_lockPositionPickerActive.load(std::memory_order_acquire) &&
+            !g_penInputActive.load(std::memory_order_acquire) &&
             g_enabled && !g_unlockedByHold && !g_cfg.foregroundBinding &&
             !g_locker.IsLocked())
             LockToCurrentConfiguredScreen();
@@ -558,6 +697,7 @@ namespace
             SyncUi();
             return;
         }
+        ClearPenInputYield();
         g_enabled = v;
         g_cfg.enabled = v;
         if (!SaveConfig(g_cfgPath, g_cfg))
@@ -572,7 +712,7 @@ namespace
                 LockToCurrentConfiguredScreen();
         }
         else
-            g_locker.Unlock();
+            UnlockCursor();
         SyncUi();
     }
 
@@ -752,15 +892,41 @@ namespace
         if (nCode == HC_ACTION)
         {
             auto* mouse = reinterpret_cast<MSLLHOOKSTRUCT*>(lp);
-            g_lastMouseX.store(mouse->pt.x, std::memory_order_relaxed);
-            g_lastMouseY.store(mouse->pt.y, std::memory_order_relaxed);
-            g_mousePositionSequence.fetch_add(1, std::memory_order_release);
-            g_lastMousePositionValid.store(true, std::memory_order_release);
-            // WM_MOUSEMOVE 不一定能在主线程每个定时周期内及时采样到。
-            // 将校验请求合并投递，快速甩动时也能尽快恢复 ClipCursor。
-            if (wp == WM_MOUSEMOVE &&
-                !g_lockPositionPickerActive.load(std::memory_order_acquire))
-                RequestMouseRevalidate();
+            if (mouse_lock::IsPenOrTouchExtraInfo(mouse->dwExtraInfo))
+            {
+                g_lastPenInputTick.store(GetTickCount64(), std::memory_order_release);
+                g_penInputActive.store(true, std::memory_order_release);
+                if (g_lockActiveForHook.load(std::memory_order_acquire))
+                    ClipCursor(nullptr);
+                RequestPenInputYield();
+                return CallNextHookEx(nullptr, nCode, wp, lp);
+            }
+
+            if (!g_penInputActive.load(std::memory_order_acquire))
+            {
+                g_lastPhysicalMouseX.store(mouse->pt.x, std::memory_order_relaxed);
+                g_lastPhysicalMouseY.store(mouse->pt.y, std::memory_order_relaxed);
+                g_lastPhysicalMouseValid.store(true, std::memory_order_release);
+
+                g_lastMouseX.store(mouse->pt.x, std::memory_order_relaxed);
+                g_lastMouseY.store(mouse->pt.y, std::memory_order_relaxed);
+                g_mousePositionSequence.fetch_add(1, std::memory_order_release);
+                g_lastMousePositionValid.store(true, std::memory_order_release);
+                // WM_MOUSEMOVE 不一定能在主线程每个定时周期内及时采样到。
+                // 将校验请求合并投递，快速甩动时也能尽快恢复 ClipCursor。
+                if (wp == WM_MOUSEMOVE &&
+                    !g_lockPositionPickerActive.load(std::memory_order_acquire))
+                    RequestMouseRevalidate();
+            }
+            else if (!g_rawInputMouseRegistered &&
+                (mouse->flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) == 0)
+            {
+                const ULONGLONG nowTick = GetTickCount64();
+                const ULONGLONG lastPen = g_lastPenInputTick.load(std::memory_order_acquire);
+                if (nowTick >= lastPen &&
+                    (nowTick - lastPen) >= mouse_lock::kPenToMouseResumeGraceMs)
+                    RequestPenInputResume();
+            }
 
             int button = MouseButtonVkFromHook(wp, *mouse);
             if (button != 0)
@@ -824,7 +990,7 @@ namespace
             if (g_cfg.foregroundBinding && g_enabled && !g_unlockedByHold &&
                 g_locker.IsLocked())
             {
-                g_locker.Unlock();
+                UnlockCursor();
             }
         }
         else if (event == EVENT_SYSTEM_MOVESIZEEND)
@@ -1433,11 +1599,19 @@ namespace
         case ID_TRAY_TOGGLE: SetEnabled(!g_enabled); break;
         case ID_TRAY_JUMPPREV:
             if (g_enabled && !g_lockPositionPickerActive.load(std::memory_order_acquire))
+            {
+                ClearPenInputYield();
                 g_locker.Jump(-1, g_cfg.lockMode, g_cfg.lockPoint);
+                SyncHookLockFlag();
+            }
             break;
         case ID_TRAY_JUMPNEXT:
             if (g_enabled && !g_lockPositionPickerActive.load(std::memory_order_acquire))
+            {
+                ClearPenInputYield();
                 g_locker.Jump(1, g_cfg.lockMode, g_cfg.lockPoint);
+                SyncHookLockFlag();
+            }
             break;
         case ID_TRAY_BIND_TOGGLE:
             g_cfg.foregroundBinding = !g_cfg.foregroundBinding;
@@ -1446,10 +1620,13 @@ namespace
             {
                 LOG_ERROR(L"切换前台绑定时配置保存失败");
             }
-            if (g_cfg.foregroundBinding)
-                RequestForegroundRefresh();
-            else
-                LockToCurrentConfiguredScreen();
+            if (!g_penInputActive.load(std::memory_order_acquire))
+            {
+                if (g_cfg.foregroundBinding)
+                    RequestForegroundRefresh();
+                else
+                    LockToCurrentConfiguredScreen();
+            }
             break;
         case ID_TRAY_BIND_SETTINGS:
         case ID_TRAY_SETTINGS:
@@ -1462,13 +1639,80 @@ namespace
         }
     }
 
+    void RegisterPointerRawInput(HWND hwnd)
+    {
+        if (!hwnd)
+            return;
+
+        RAWINPUTDEVICE mouseDev{ 0x01, 0x02, RIDEV_INPUTSINK, hwnd };
+        g_rawInputMouseRegistered = RegisterRawInputDevices(&mouseDev, 1, sizeof(mouseDev)) != FALSE;
+        if (!g_rawInputMouseRegistered)
+            LOG_WARN(L"注册鼠标 Raw Input 失败 (错误码 %d)", GetLastError());
+
+        const RAWINPUTDEVICE pointerDevs[] = {
+            { 0x0D, 0x01, RIDEV_INPUTSINK, hwnd }, // Digitizer
+            { 0x0D, 0x02, RIDEV_INPUTSINK, hwnd }, // Pen
+            { 0x0D, 0x04, RIDEV_INPUTSINK, hwnd }, // Touch Screen (excludes 0x05 Touchpad)
+        };
+        for (const auto& dev : pointerDevs)
+        {
+            if (!RegisterRawInputDevices(&dev, 1, sizeof(dev)))
+                LOG_WARN(L"注册数位笔/触控 Raw Input (usage 0x%02X) 失败 (错误码 %d)",
+                    dev.usUsage, GetLastError());
+        }
+    }
+
+    void HandleRawInput(HRAWINPUT rawInput)
+    {
+        if (!rawInput)
+            return;
+
+        RAWINPUTHEADER header{};
+        UINT headerSize = sizeof(header);
+        if (GetRawInputData(rawInput, RID_HEADER, &header, &headerSize,
+                sizeof(RAWINPUTHEADER)) != sizeof(RAWINPUTHEADER))
+            return;
+
+        if (header.dwType == RIM_TYPEHID)
+        {
+            BeginPenInputYield(GetTickCount64());
+            return;
+        }
+
+        if (header.dwType != RIM_TYPEMOUSE)
+            return;
+
+        RAWINPUT raw{};
+        UINT dataSize = sizeof(raw);
+        if (GetRawInputData(rawInput, RID_INPUT, &raw, &dataSize,
+                sizeof(RAWINPUTHEADER)) == static_cast<UINT>(-1))
+            return;
+
+        const ULONGLONG nowTick = GetTickCount64();
+        if (mouse_lock::IsAbsolutePointerMouseInput(raw.data.mouse))
+        {
+            g_penYieldTracker.OnAbsoluteMouseInput(nowTick);
+            if (g_penYieldTracker.penActive)
+                g_lastPenInputTick.store(nowTick, std::memory_order_release);
+        }
+        else if (mouse_lock::IsRelativePhysicalMouseInput(raw.data.mouse))
+        {
+            if (g_penYieldTracker.OnPhysicalMouseInput(
+                    raw.data.mouse.lLastX,
+                    raw.data.mouse.lLastY,
+                    raw.data.mouse.usButtonFlags != 0,
+                    nowTick))
+                EndPenInputYield();
+        }
+    }
+
     void ExitApplication()
     {
         g_quitting = true;
         g_lockPositionPicker.Cancel();
         LOG_INFO(L"MouseLock 退出");
         UninstallHooks();
-        g_locker.Unlock();
+        UnlockCursor();
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
         if (g_icon) { DestroyIcon(g_icon); g_icon = nullptr; }
         DestroySettingsControls();
@@ -1488,8 +1732,8 @@ namespace
         }
 
         if (msg == WM_COMMAND || msg == WM_NOTIFY || msg == WM_SIZE ||
-            msg == WM_GETMINMAXINFO || msg == WM_CTLCOLORSTATIC ||
-            msg == WM_CTLCOLORBTN)
+            msg == WM_GETMINMAXINFO || msg == WM_DPICHANGED ||
+            msg == WM_CTLCOLORSTATIC || msg == WM_CTLCOLORBTN)
         {
             LRESULT settingsResult = 0;
             if (HandleSettingsMessage(hwnd, msg, wp, lp, settingsResult))
@@ -1533,11 +1777,31 @@ namespace
             if (g_enabled && !g_lockPositionPickerActive.load(std::memory_order_acquire) &&
                 (direction == -1 || direction == 1))
             {
+                ClearPenInputYield();
                 LOG_INFO(L"快捷键: 跳转到%s屏", direction < 0 ? L"左" : L"右");
                 g_locker.Jump(direction, g_cfg.lockMode, g_cfg.lockPoint);
+                SyncHookLockFlag();
             }
             return 0;
         }
+
+        case kMsgPenInputYield:
+        {
+            g_penYieldPosted.store(false);
+            ULONGLONG penTick = g_lastPenInputTick.load(std::memory_order_acquire);
+            BeginPenInputYield(penTick ? penTick : GetTickCount64());
+            return 0;
+        }
+
+        case kMsgPenInputResume:
+            g_penResumePosted.store(false);
+            if (g_penInputActive.load(std::memory_order_acquire))
+                EndPenInputYield();
+            return 0;
+
+        case WM_INPUT:
+            HandleRawInput(reinterpret_cast<HRAWINPUT>(lp));
+            break;
 
         case kMsgBeginLockPositionPick:
             BeginLockPositionPick();
@@ -1562,7 +1826,8 @@ namespace
             const unsigned int sequenceAtStart =
                 g_mousePositionSequence.load(std::memory_order_acquire);
             if (g_enabled && !g_unlockedByHold &&
-                !g_lockPositionPickerActive.load(std::memory_order_acquire))
+                !g_lockPositionPickerActive.load(std::memory_order_acquire) &&
+                !g_penInputActive.load(std::memory_order_acquire))
             {
                 POINT observed{};
                 const POINT* observedPtr = nullptr;
@@ -1579,6 +1844,7 @@ namespace
             // handled, schedule one more pass so the newest coordinate is not
             // left waiting for the 25ms backup timer.
             if (!g_lockPositionPickerActive.load(std::memory_order_acquire) &&
+                !g_penInputActive.load(std::memory_order_acquire) &&
                 g_mousePositionSequence.load(std::memory_order_acquire) != sequenceAtStart)
                 RequestMouseRevalidate();
             return 0;
@@ -1599,10 +1865,13 @@ namespace
             {
                 if (!g_lockPositionPickerActive.load(std::memory_order_acquire))
                 {
-                    ReconcileForegroundWindow();
-                    g_locker.Revalidate(false);
+                    if (!g_penInputActive.load(std::memory_order_acquire))
+                    {
+                        ReconcileForegroundWindow();
+                        g_locker.Revalidate(false);
+                        ReassertLock();
+                    }
                     ReconcileUnlockState();
-                    ReassertLock();
                 }
                 // Explorer 尚未就绪时重试添加；隐藏偏好则保持移除状态。
                 ApplyTrayIconPreference(false);
@@ -1838,7 +2107,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
         if (hideTrayIconChanged)
             ApplyTrayIconPreference(true);
         if ((lockPositionChanged || foregroundBindingChanged) &&
-            g_enabled && !g_unlockedByHold)
+            g_enabled && !g_unlockedByHold &&
+            !g_penInputActive.load(std::memory_order_acquire))
         {
             if (g_cfg.foregroundBinding)
                 RequestForegroundRefresh();
@@ -1860,7 +2130,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
                 MessageBoxW(g_hwnd, L"配置保存失败，请检查文件权限或磁盘空间。",
                     L"错误", MB_OK | MB_ICONERROR);
             }
-            if (g_enabled && !g_unlockedByHold)
+            if (g_enabled && !g_unlockedByHold &&
+                !g_penInputActive.load(std::memory_order_acquire))
                 RequestForegroundRefresh();
         };
     g_settingsCallbacks.onEnabledChanged = [](bool enabled) {
@@ -1904,19 +2175,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
         return 1;
     }
 
-    RECT rc{ 0, 0, kSettingsWindowWidth, kSettingsWindowHeight };
-    DWORD style = WS_CAPTION | WS_SYSMENU | WS_THICKFRAME |
-        WS_MAXIMIZEBOX | WS_MINIMIZEBOX;
-    if (!AdjustWindowRectEx(&rc, style, FALSE, 0))
-    {
-        LOG_ERROR(L"主窗口尺寸计算失败 (错误码 %d)", GetLastError());
-        if (g_trayMenu) { DestroyMenu(g_trayMenu); g_trayMenu = nullptr; }
-        if (g_icon) { DestroyIcon(g_icon); g_icon = nullptr; }
-        CloseHandle(hMutex);
-        ShutdownLogger();
-        return 1;
-    }
-
     RECT workArea{};
     POINT cursor{};
     HMONITOR monitor = GetCursorPos(&cursor)
@@ -1933,9 +2191,31 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
     {
         workArea = monitorInfo.rcWork;
     }
+
+    const UINT initialDpi = mouse_lock::GetMonitorDpi(monitor);
+    const UINT initialLayoutDpi = mouse_lock::GetLayoutDpiForDpi(initialDpi);
+    RECT rc{
+        0,
+        0,
+        mouse_lock::ScaleForDpi(kSettingsWindowWidth, initialLayoutDpi),
+        mouse_lock::ScaleForDpi(kSettingsWindowHeight, initialLayoutDpi)
+    };
+    const DWORD style = WS_CAPTION | WS_SYSMENU | WS_THICKFRAME |
+        WS_MAXIMIZEBOX | WS_MINIMIZEBOX;
+    const DWORD exStyle = WS_EX_CONTROLPARENT | WS_EX_APPWINDOW;
+    if (!mouse_lock::AdjustWindowRectForDpi(&rc, style, FALSE, exStyle, initialDpi))
+    {
+        LOG_ERROR(L"主窗口尺寸计算失败 (错误码 %d)", GetLastError());
+        if (g_trayMenu) { DestroyMenu(g_trayMenu); g_trayMenu = nullptr; }
+        if (g_icon) { DestroyIcon(g_icon); g_icon = nullptr; }
+        CloseHandle(hMutex);
+        ShutdownLogger();
+        return 1;
+    }
+
     RECT fittedRect = mouse_lock::FitWindowRectToWorkArea(rc, workArea);
 
-    g_hwnd = CreateWindowExW(WS_EX_CONTROLPARENT | WS_EX_APPWINDOW,
+    g_hwnd = CreateWindowExW(exStyle,
         kMainClass, L"鼠标锁定 - 设置", style,
         fittedRect.left, fittedRect.top,
         fittedRect.right - fittedRect.left, fittedRect.bottom - fittedRect.top,
@@ -1966,6 +2246,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
     if (!g_cfg.hideTrayIcon && !TryAddTrayIcon(true))
         LOG_WARN(L"托盘图标初始化失败，将在定时器中重试");
 
+    RegisterPointerRawInput(g_hwnd);
     InstallHooks();
     if (!SetTimer(g_hwnd, kTimerBackup, kBackupIntervalMs, nullptr))
         LOG_ERROR(L"备用校验定时器创建失败 (错误码 %d)", GetLastError());

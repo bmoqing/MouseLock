@@ -40,6 +40,7 @@ private:
     HWND m_hwnd = nullptr;
     HWND m_owner = nullptr;
     HPEN m_reticlePen = nullptr;
+    HFONT m_instructionFont = nullptr;
     Callback m_callback;
     bool m_mouseDown = false;
     POINT m_selectedPoint{};

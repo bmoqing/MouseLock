@@ -3,6 +3,7 @@
 #include "hotkey_validation.h"
 #include "handle_guard.h"
 #include "constants.h"
+#include "dpi_helpers.h"
 
 #include <string>
 #include <functional>
@@ -52,10 +53,28 @@ namespace
     {
         AppConfig cfg;
         HWND hwnd = nullptr;
+        UINT dpi = mouse_lock::kDefaultDpi;
+        UINT layoutDpi = mouse_lock::kDefaultDpi;
+        HFONT regularFont = nullptr;
+        HFONT boldFont = nullptr;
+        HWND unlockLabel = nullptr;
+        HWND jumpLeftLabel = nullptr;
+        HWND jumpRightLabel = nullptr;
+        HWND toggleLockLabel = nullptr;
+        HWND lockModeHeader = nullptr;
+        HWND startupHeader = nullptr;
         HWND unlockEdit = nullptr;
         HWND toggleLockEdit = nullptr;
         HWND jumpLeftEdit = nullptr;
         HWND jumpRightEdit = nullptr;
+        HWND unlockRestore = nullptr;
+        HWND unlockClear = nullptr;
+        HWND toggleLockRestore = nullptr;
+        HWND toggleLockClear = nullptr;
+        HWND jumpLeftRestore = nullptr;
+        HWND jumpLeftClear = nullptr;
+        HWND jumpRightRestore = nullptr;
+        HWND jumpRightClear = nullptr;
         HWND chkEnabled = nullptr;
         HWND chkSilent = nullptr;
         HWND chkAutoStart = nullptr;
@@ -532,7 +551,6 @@ namespace
     }
 
     WNDPROC g_origHotkeyEditProc = nullptr;
-    HFONT g_boldFont = nullptr;
 
     bool IsModifierVk(int vk)
     {
@@ -705,12 +723,10 @@ namespace
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
 
-    HWND CreateLabel(HWND parent, const wchar_t* text, int x, int y, bool bold)
+    HWND CreateLabel(HWND parent, const wchar_t* text, int x, int y)
     {
-        HWND h = CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE | SS_LEFT,
+        return CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE | SS_LEFT,
             x, y, 300, 16, parent, nullptr, nullptr, nullptr);
-        SendMessageW(h, WM_SETFONT, (WPARAM)(bold ? g_boldFont : GetStockObject(DEFAULT_GUI_FONT)), TRUE);
-        return h;
     }
 
     HWND CreateEdit(HWND parent, int x, int y, int w, int h, Hotkey* target)
@@ -720,27 +736,109 @@ namespace
             x, y, w, h, parent, nullptr, nullptr, nullptr);
         SetWindowLongPtrW(e, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(target));
         SetWindowLongPtrW(e, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(HotkeyEditProc));
-        SendMessageW(e, WM_SETFONT, (WPARAM)GetStockObject(DEFAULT_GUI_FONT), TRUE);
         return e;
     }
 
     HWND CreateButton(HWND parent, const wchar_t* text, int x, int y, int w, int h, int id)
     {
-        HWND b = CreateWindowExW(0, L"BUTTON", text,
+        return CreateWindowExW(0, L"BUTTON", text,
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
             x, y, w, h, parent, (HMENU)(INT_PTR)id, nullptr, nullptr);
-        SendMessageW(b, WM_SETFONT, (WPARAM)GetStockObject(DEFAULT_GUI_FONT), TRUE);
-        return b;
     }
 
     HWND CreateCheck(HWND parent, const wchar_t* text, int x, int y, int id,
                      int width = 400)
     {
-        HWND c = CreateWindowExW(0, L"BUTTON", text,
+        return CreateWindowExW(0, L"BUTTON", text,
             WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
             x, y, width, 18, parent, (HMENU)(INT_PTR)id, nullptr, nullptr);
-        SendMessageW(c, WM_SETFONT, (WPARAM)GetStockObject(DEFAULT_GUI_FONT), TRUE);
-        return c;
+    }
+
+    void ApplyFontsToControls(bool redraw)
+    {
+        if (!g_ctx)
+            return;
+
+        auto setFont = [redraw](HWND control, HFONT font) {
+            if (control && font)
+                SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font),
+                    redraw ? TRUE : FALSE);
+        };
+
+        const HWND boldControls[] = {
+            g_ctx->lockModeHeader,
+            g_ctx->startupHeader,
+            g_ctx->applicationLabel,
+            g_ctx->bindingLabel,
+        };
+        for (HWND control : boldControls)
+            setFont(control, g_ctx->boldFont ? g_ctx->boldFont : g_ctx->regularFont);
+
+        const HWND regularControls[] = {
+            g_ctx->unlockLabel,
+            g_ctx->jumpLeftLabel,
+            g_ctx->jumpRightLabel,
+            g_ctx->toggleLockLabel,
+            g_ctx->lockPositionLabel,
+            g_ctx->unlockEdit,
+            g_ctx->jumpLeftEdit,
+            g_ctx->jumpRightEdit,
+            g_ctx->toggleLockEdit,
+            g_ctx->unlockRestore,
+            g_ctx->unlockClear,
+            g_ctx->jumpLeftRestore,
+            g_ctx->jumpLeftClear,
+            g_ctx->jumpRightRestore,
+            g_ctx->jumpRightClear,
+            g_ctx->toggleLockRestore,
+            g_ctx->toggleLockClear,
+            g_ctx->chkEnabled,
+            g_ctx->chkCenter,
+            g_ctx->chkCustomLock,
+            g_ctx->pickLockPosition,
+            g_ctx->chkBinding,
+            g_ctx->chkSilent,
+            g_ctx->chkAutoStart,
+            g_ctx->chkHideTrayIcon,
+            g_ctx->applicationSearch,
+            g_ctx->applicationList,
+            g_ctx->bindingList,
+            g_ctx->showHidden,
+            g_ctx->refreshBindings,
+            g_ctx->bindSelected,
+            g_ctx->removeBindings,
+            g_ctx->clearBindings,
+        };
+        for (HWND control : regularControls)
+            setFont(control, g_ctx->regularFont);
+    }
+
+    void UpdateFontsForDpi(UINT newDpi)
+    {
+        if (!g_ctx)
+            return;
+
+        UINT safeDpi = newDpi > 0 ? newDpi : mouse_lock::kDefaultDpi;
+        LOGFONTW regularLogFont{};
+        HFONT nextRegular = mouse_lock::CreateUiFontForDpi(safeDpi, false, &regularLogFont);
+        HFONT nextBold = mouse_lock::CreateUiFontForDpi(safeDpi, true);
+
+        g_ctx->dpi = safeDpi;
+        g_ctx->layoutDpi = mouse_lock::ComputeLayoutDpi(safeDpi, regularLogFont.lfHeight);
+
+        HFONT oldRegular = g_ctx->regularFont;
+        HFONT oldBold = g_ctx->boldFont;
+        if (nextRegular)
+            g_ctx->regularFont = nextRegular;
+        if (nextBold)
+            g_ctx->boldFont = nextBold;
+
+        ApplyFontsToControls(true);
+
+        if (oldRegular && oldRegular != g_ctx->regularFont)
+            DeleteObject(oldRegular);
+        if (oldBold && oldBold != g_ctx->boldFont)
+            DeleteObject(oldBold);
     }
 
     const std::vector<ListDisplayItem>& ListItemsForList(HWND list)
@@ -768,47 +866,118 @@ namespace
             LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT | LVS_EX_LABELTIP);
     }
 
-    void LayoutBindingControls(HWND hwnd)
+    void LayoutSettingsControls(HWND hwnd)
     {
-        if (!g_ctx)
+        if (!g_ctx || IsIconic(hwnd))
             return;
-        if (IsIconic(hwnd))
-            return;
+
         RECT client{};
         GetClientRect(hwnd, &client);
-        int width = client.right - 32;
-        if (width < 720)
-            width = 720;
-        int leftWidth = (width - 16) / 2;
-        int rightX = 16 + leftWidth + 16;
-        int rightWidth = width - leftWidth - 16;
 
-        // Keep the hidden-entry checkbox and action buttons outside both lists.
-        const int listTop = 425;
-        const int labelHeight = 16;
-        const int labelSearchGap = 4;
-        const int searchHeight = 23;
-        const int searchListGap = 4;
-        const int hiddenHeight = 18;
-        const int hiddenGap = 8;
-        const int buttonHeight = 28;
-        const int buttonGap = 8;
-        const int bottomMargin = 12;
-        int buttonTop = client.bottom - bottomMargin - buttonHeight;
-        int hiddenTop = buttonTop - buttonGap - hiddenHeight;
-        int listBottom = hiddenTop - hiddenGap;
-        MoveWindow(g_ctx->applicationLabel, 16, 378, leftWidth, labelHeight, TRUE);
-        MoveWindow(g_ctx->applicationSearch, 16, 398, leftWidth, searchHeight, TRUE);
-        MoveWindow(g_ctx->applicationList, 16, listTop, leftWidth, listBottom - listTop, TRUE);
-        ListView_SetColumnWidth(g_ctx->applicationList, 0, (std::max)(0, leftWidth - 4));
-        MoveWindow(g_ctx->bindingLabel, rightX, 378, rightWidth, labelHeight, TRUE);
-        MoveWindow(g_ctx->bindingList, rightX, 398, rightWidth, listBottom - 398, TRUE);
-        ListView_SetColumnWidth(g_ctx->bindingList, 0, (std::max)(0, rightWidth - 4));
-        MoveWindow(g_ctx->showHidden, 16, hiddenTop, width, hiddenHeight, TRUE);
-        MoveWindow(g_ctx->refreshBindings, 16, buttonTop, 100, buttonHeight, TRUE);
-        MoveWindow(g_ctx->bindSelected, 128, buttonTop, 120, buttonHeight, TRUE);
-        MoveWindow(g_ctx->removeBindings, 260, buttonTop, 120, buttonHeight, TRUE);
-        MoveWindow(g_ctx->clearBindings, 392, buttonTop, 120, buttonHeight, TRUE);
+        const UINT dpi = g_ctx->layoutDpi;
+        auto scale = [dpi](int value) {
+            return mouse_lock::ScaleForDpi(value, dpi);
+        };
+
+        const int margin = scale(16);
+        const int gap = scale(16);
+        const int fullWidth = (std::max)(scale(200), static_cast<int>(client.right) - margin * 2);
+
+        const int labelX = margin;
+        const int labelWidth = scale(138);
+        const int labelHeight = scale(20);
+        const int editX = scale(158);
+        const int editWidth = scale(196);
+        const int editHeight = scale(24);
+        const int restoreX = scale(360);
+        const int clearX = scale(392);
+        const int iconBtnWidth = scale(28);
+
+        struct HotkeyRowLayout
+        {
+            HWND label;
+            HWND edit;
+            HWND restore;
+            HWND clear;
+            int rowY;
+        };
+        const HotkeyRowLayout rows[] = {
+            { g_ctx->unlockLabel, g_ctx->unlockEdit, g_ctx->unlockRestore, g_ctx->unlockClear, 18 },
+            { g_ctx->jumpLeftLabel, g_ctx->jumpLeftEdit, g_ctx->jumpLeftRestore, g_ctx->jumpLeftClear, 54 },
+            { g_ctx->jumpRightLabel, g_ctx->jumpRightEdit, g_ctx->jumpRightRestore, g_ctx->jumpRightClear, 90 },
+            { g_ctx->toggleLockLabel, g_ctx->toggleLockEdit, g_ctx->toggleLockRestore, g_ctx->toggleLockClear, 126 },
+        };
+        for (const auto& row : rows)
+        {
+            const int y = scale(row.rowY);
+            MoveWindow(row.label, labelX, scale(row.rowY + 2), labelWidth, labelHeight, TRUE);
+            MoveWindow(row.edit, editX, y, editWidth, editHeight, TRUE);
+            MoveWindow(row.restore, restoreX, y, iconBtnWidth, editHeight, TRUE);
+            MoveWindow(row.clear, clearX, y, iconBtnWidth, editHeight, TRUE);
+        }
+
+        const int enabledX = scale(520);
+        const int enabledWidth = (std::max)(scale(180), static_cast<int>(client.right) - enabledX - margin);
+        MoveWindow(g_ctx->chkEnabled, enabledX, scale(20), enabledWidth, scale(20), TRUE);
+
+        const int rowHeight = scale(20);
+        MoveWindow(g_ctx->lockModeHeader, margin, scale(160), fullWidth, rowHeight, TRUE);
+        MoveWindow(g_ctx->chkCenter, margin, scale(184), fullWidth, rowHeight, TRUE);
+        MoveWindow(g_ctx->chkCustomLock, scale(kCustomLockCheckboxX), scale(kCustomLockCheckboxY),
+            scale(kCustomLockCheckboxWidth), rowHeight, TRUE);
+        MoveWindow(g_ctx->pickLockPosition, scale(kPickLockPositionButtonX), scale(208),
+            scale(100), scale(24), TRUE);
+        const int lockPosLabelX = scale(362);
+        const int lockPosLabelWidth = (std::max)(scale(180), static_cast<int>(client.right) - lockPosLabelX - margin);
+        MoveWindow(g_ctx->lockPositionLabel, lockPosLabelX, scale(211), lockPosLabelWidth, rowHeight, TRUE);
+        MoveWindow(g_ctx->chkBinding, margin, scale(240), fullWidth, rowHeight, TRUE);
+
+        MoveWindow(g_ctx->startupHeader, margin, scale(270), fullWidth, rowHeight, TRUE);
+        MoveWindow(g_ctx->chkSilent, margin, scale(294), fullWidth, rowHeight, TRUE);
+        MoveWindow(g_ctx->chkAutoStart, margin, scale(320), fullWidth, rowHeight, TRUE);
+        MoveWindow(g_ctx->chkHideTrayIcon, margin, scale(346), fullWidth, rowHeight, TRUE);
+
+        const int leftWidth = (fullWidth - gap) / 2;
+        const int rightX = margin + leftWidth + gap;
+        const int rightWidth = fullWidth - leftWidth - gap;
+
+        const int labelY = scale(378);
+        const int labelSearchGap = scale(4);
+        const int searchY = labelY + rowHeight + labelSearchGap;
+        const int searchHeight = scale(24);
+        const int searchListGap = scale(4);
+        const int listTop = searchY + searchHeight + searchListGap;
+        const int hiddenHeight = scale(20);
+        const int hiddenGap = scale(8);
+        const int buttonHeight = scale(28);
+        const int buttonGap = scale(8);
+        const int bottomMargin = scale(12);
+        const int buttonTop = static_cast<int>(client.bottom) - bottomMargin - buttonHeight;
+        const int hiddenTop = buttonTop - buttonGap - hiddenHeight;
+        const int listBottom = hiddenTop - hiddenGap;
+        const int appListHeight = (std::max)(0, listBottom - listTop);
+        const int bindListHeight = (std::max)(0, listBottom - searchY);
+
+        MoveWindow(g_ctx->applicationLabel, margin, labelY, leftWidth, rowHeight, TRUE);
+        MoveWindow(g_ctx->applicationSearch, margin, searchY, leftWidth, searchHeight, TRUE);
+        MoveWindow(g_ctx->applicationList, margin, listTop, leftWidth, appListHeight, TRUE);
+        ListView_SetColumnWidth(g_ctx->applicationList, 0, (std::max)(0, leftWidth - scale(4)));
+
+        MoveWindow(g_ctx->bindingLabel, rightX, labelY, rightWidth, rowHeight, TRUE);
+        MoveWindow(g_ctx->bindingList, rightX, searchY, rightWidth, bindListHeight, TRUE);
+        ListView_SetColumnWidth(g_ctx->bindingList, 0, (std::max)(0, rightWidth - scale(4)));
+
+        MoveWindow(g_ctx->showHidden, margin, hiddenTop, fullWidth, hiddenHeight, TRUE);
+
+        const int btnGap = scale(12);
+        const int wRefresh = scale(100);
+        const int wAction = scale(120);
+        MoveWindow(g_ctx->refreshBindings, margin, buttonTop, wRefresh, buttonHeight, TRUE);
+        MoveWindow(g_ctx->bindSelected, margin + wRefresh + btnGap, buttonTop, wAction, buttonHeight, TRUE);
+        MoveWindow(g_ctx->removeBindings, margin + wRefresh + btnGap + wAction + btnGap,
+            buttonTop, wAction, buttonHeight, TRUE);
+        MoveWindow(g_ctx->clearBindings, margin + wRefresh + btnGap + (wAction + btnGap) * 2,
+            buttonTop, wAction, buttonHeight, TRUE);
     }
 
     void ApplyDefaultGood(HWND edit, Hotkey& hk, const Hotkey& def)
@@ -839,10 +1008,6 @@ void CreateSettingsControls(HWND parent, const AppConfig& current, bool enabled,
     commonControls.dwICC = ICC_LISTVIEW_CLASSES;
     InitCommonControlsEx(&commonControls);
 
-    g_boldFont = CreateFontW(-11, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
-
     WNDCLASSEXW wce{};
     wce.cbSize = sizeof(wce);
     if (GetClassInfoExW(nullptr, L"EDIT", &wce) && wce.lpfnWndProc)
@@ -869,25 +1034,25 @@ void CreateSettingsControls(HWND parent, const AppConfig& current, bool enabled,
     g_ctx->onHotkeyCaptureChanged = callbacks.onHotkeyCaptureChanged;
     g_ctx->onPickLockPosition = callbacks.onPickLockPosition;
 
-    CreateLabel(parent, L"临时解锁键（长按）：", 16, 22, false);
-    CreateLabel(parent, L"跳转到上一屏幕：", 16, 58, false);
-    CreateLabel(parent, L"跳转到下一屏幕：", 16, 94, false);
-    CreateLabel(parent, L"启用/停用锁定：", 16, 130, false);
-    CreateLabel(parent, L"锁定模式", 16, 158, true);
+    g_ctx->unlockLabel = CreateLabel(parent, L"临时解锁键（长按）：", 16, 22);
+    g_ctx->jumpLeftLabel = CreateLabel(parent, L"跳转到上一屏幕：", 16, 58);
+    g_ctx->jumpRightLabel = CreateLabel(parent, L"跳转到下一屏幕：", 16, 94);
+    g_ctx->toggleLockLabel = CreateLabel(parent, L"启用/停用锁定：", 16, 130);
+    g_ctx->lockModeHeader = CreateLabel(parent, L"锁定模式", 16, 158);
 
-    g_ctx->unlockEdit = CreateEdit(parent, 150, 18, 196, 23, &g_ctx->cfg.unlock);
-    g_ctx->toggleLockEdit = CreateEdit(parent, 150, 126, 196, 23, &g_ctx->cfg.toggleLock);
-    g_ctx->jumpLeftEdit = CreateEdit(parent, 150, 54, 196, 23, &g_ctx->cfg.jumpLeft);
-    g_ctx->jumpRightEdit = CreateEdit(parent, 150, 90, 196, 23, &g_ctx->cfg.jumpRight);
+    g_ctx->unlockEdit = CreateEdit(parent, 158, 18, 196, 23, &g_ctx->cfg.unlock);
+    g_ctx->toggleLockEdit = CreateEdit(parent, 158, 126, 196, 23, &g_ctx->cfg.toggleLock);
+    g_ctx->jumpLeftEdit = CreateEdit(parent, 158, 54, 196, 23, &g_ctx->cfg.jumpLeft);
+    g_ctx->jumpRightEdit = CreateEdit(parent, 158, 90, 196, 23, &g_ctx->cfg.jumpRight);
 
-    CreateButton(parent, L"↻", 352, 18, 26, 23, IDC_UNLOCK_RESTORE);
-    CreateButton(parent, L"✕", 382, 18, 26, 23, IDC_UNLOCK_CLEAR);
-    CreateButton(parent, L"↻", 352, 126, 26, 23, IDC_TOGGLELOCK_RESTORE);
-    CreateButton(parent, L"✕", 382, 126, 26, 23, IDC_TOGGLELOCK_CLEAR);
-    CreateButton(parent, L"↻", 352, 54, 26, 23, IDC_JUMPLEFT_RESTORE);
-    CreateButton(parent, L"✕", 382, 54, 26, 23, IDC_JUMPLEFT_CLEAR);
-    CreateButton(parent, L"↻", 352, 90, 26, 23, IDC_JUMPRIGHT_RESTORE);
-    CreateButton(parent, L"✕", 382, 90, 26, 23, IDC_JUMPRIGHT_CLEAR);
+    g_ctx->unlockRestore = CreateButton(parent, L"↻", 360, 18, 28, 24, IDC_UNLOCK_RESTORE);
+    g_ctx->unlockClear = CreateButton(parent, L"✕", 392, 18, 28, 24, IDC_UNLOCK_CLEAR);
+    g_ctx->toggleLockRestore = CreateButton(parent, L"↻", 360, 126, 28, 24, IDC_TOGGLELOCK_RESTORE);
+    g_ctx->toggleLockClear = CreateButton(parent, L"✕", 392, 126, 28, 24, IDC_TOGGLELOCK_CLEAR);
+    g_ctx->jumpLeftRestore = CreateButton(parent, L"↻", 360, 54, 28, 24, IDC_JUMPLEFT_RESTORE);
+    g_ctx->jumpLeftClear = CreateButton(parent, L"✕", 392, 54, 28, 24, IDC_JUMPLEFT_CLEAR);
+    g_ctx->jumpRightRestore = CreateButton(parent, L"↻", 360, 90, 28, 24, IDC_JUMPRIGHT_RESTORE);
+    g_ctx->jumpRightClear = CreateButton(parent, L"✕", 392, 90, 28, 24, IDC_JUMPRIGHT_CLEAR);
 
     g_ctx->chkEnabled = CreateCheck(parent, L"启用鼠标锁定", 520, 18, IDC_CHK_ENABLED);
     SendMessageW(g_ctx->chkEnabled, BM_SETCHECK, enabled ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -898,23 +1063,23 @@ void CreateSettingsControls(HWND parent, const AppConfig& current, bool enabled,
     g_ctx->pickLockPosition = CreateButton(parent, L"选择位置...",
         kPickLockPositionButtonX, 206, 100, 24,
         IDC_BTN_PICK_LOCK_POSITION);
-    g_ctx->lockPositionLabel = CreateLabel(parent, L"位置：50.00%，50.00%", 362, 210, false);
+    g_ctx->lockPositionLabel = CreateLabel(parent, L"位置：50.00%，50.00%", 362, 210);
     g_ctx->chkBinding = CreateCheck(parent, L"仅当前绑定窗口或进程在前台时锁定", 16, 238, IDC_CHK_BINDING);
-    CreateLabel(parent, L"启动选项", 16, 266, true);
+    g_ctx->startupHeader = CreateLabel(parent, L"启动选项", 16, 266);
     g_ctx->chkSilent = CreateCheck(parent, L"启动时静默启动到托盘（不显示主窗口）", 16, 290, IDC_CHK_SILENT);
     g_ctx->chkAutoStart = CreateCheck(parent, L"开机自动启动", 16, 318, IDC_CHK_AUTOSTART);
     g_ctx->chkHideTrayIcon = CreateCheck(parent,
         L"隐藏系统托盘图标（再次运行程序可打开设置）", 16, 346, IDC_CHK_HIDE_TRAY_ICON);
 
-    g_ctx->applicationLabel = CreateLabel(parent, L"绑定应用（窗口和进程统一）", 16, 378, true);
+    g_ctx->applicationLabel = CreateLabel(parent, L"绑定应用（窗口和进程统一）", 16, 378);
     g_ctx->applicationSearch = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 16, 398, 360, 23, parent,
+        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP, 16, 398, 360, 23, parent,
         (HMENU)(INT_PTR)IDC_EDIT_WINDOW_SEARCH, nullptr, nullptr);
     g_ctx->applicationList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA |
             LVS_NOCOLUMNHEADER | LVS_SHOWSELALWAYS,
         16, 425, 360, 120, parent, (HMENU)(INT_PTR)IDC_LIST_BIND_WINDOWS, nullptr, nullptr);
-    g_ctx->bindingLabel = CreateLabel(parent, L"当前已绑定", 392, 378, true);
+    g_ctx->bindingLabel = CreateLabel(parent, L"当前已绑定", 392, 378);
     g_ctx->bindingList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA |
             LVS_NOCOLUMNHEADER | LVS_SHOWSELALWAYS,
@@ -927,10 +1092,11 @@ void CreateSettingsControls(HWND parent, const AppConfig& current, bool enabled,
     g_ctx->removeBindings = CreateButton(parent, L"移除选中绑定", 260, 680, 120, 28, IDC_BTN_REMOVE_BINDINGS);
     g_ctx->clearBindings = CreateButton(parent, L"清空全部绑定", 392, 680, 120, 28, IDC_BTN_CLEAR_BINDINGS);
 
+    UpdateFontsForDpi(mouse_lock::GetWindowDpi(parent));
     SyncSettingsControls(current, enabled);
     SendMessageW(g_ctx->showHidden, BM_SETCHECK, BST_UNCHECKED, 0);
     RefreshBindingLists();
-    LayoutBindingControls(parent);
+    LayoutSettingsControls(parent);
 }
 
 void SyncSettingsControls(const AppConfig& config, bool enabled)
@@ -946,10 +1112,18 @@ void DestroySettingsControls()
 {
     if (!g_ctx)
         return;
+    if (g_ctx->regularFont)
+    {
+        DeleteObject(g_ctx->regularFont);
+        g_ctx->regularFont = nullptr;
+    }
+    if (g_ctx->boldFont)
+    {
+        DeleteObject(g_ctx->boldFont);
+        g_ctx->boldFont = nullptr;
+    }
     delete g_ctx;
     g_ctx = nullptr;
-    DeleteObject(g_boldFont);
-    g_boldFont = nullptr;
     g_origHotkeyEditProc = nullptr;
 }
 
@@ -1039,12 +1213,42 @@ bool HandleSettingsMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT& r
         return true;
     }
     case WM_SIZE:
-        LayoutBindingControls(hwnd); result = 0; return true;
+        LayoutSettingsControls(hwnd); result = 0; return true;
+    case WM_DPICHANGED:
+    {
+        UINT newDpi = HIWORD(wp);
+        if (newDpi == 0)
+            newDpi = LOWORD(wp);
+        if (newDpi == 0)
+            newDpi = mouse_lock::GetWindowDpi(hwnd);
+
+        UpdateFontsForDpi(newDpi);
+        if (lp != 0)
+        {
+            const auto* suggested = reinterpret_cast<const RECT*>(lp);
+            SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+                suggested->right - suggested->left, suggested->bottom - suggested->top,
+                SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        LayoutSettingsControls(hwnd);
+        RedrawWindow(hwnd, nullptr, nullptr,
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        result = 0;
+        return true;
+    }
     case WM_GETMINMAXINFO:
     {
         auto* info = reinterpret_cast<MINMAXINFO*>(lp);
-        info->ptMinTrackSize.x = kSettingsWindowMinWidth;
-        info->ptMinTrackSize.y = kSettingsWindowMinHeight;
+        POINT scaledMin{
+            mouse_lock::ScaleForDpi(kSettingsWindowMinWidth, g_ctx->layoutDpi),
+            mouse_lock::ScaleForDpi(kSettingsWindowMinHeight, g_ctx->layoutDpi)
+        };
+        HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO monitorInfo{};
+        monitorInfo.cbSize = sizeof(monitorInfo);
+        if (monitor && GetMonitorInfoW(monitor, &monitorInfo))
+            scaledMin = mouse_lock::ClampMinTrackSizeToWorkArea(scaledMin, monitorInfo.rcWork);
+        info->ptMinTrackSize = scaledMin;
         result = 0;
         return true;
     }

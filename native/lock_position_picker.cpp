@@ -1,4 +1,5 @@
 #include "lock_position_picker.h"
+#include "dpi_helpers.h"
 
 #include <string>
 #include <utility>
@@ -61,6 +62,8 @@ bool LockPositionPicker::Start(HWND owner, HINSTANCE instance, Callback callback
         m_callback = {};
         return false;
     }
+    m_instructionFont = mouse_lock::CreateUiFontForDpi(
+        mouse_lock::GetWindowDpi(m_hwnd), false);
 
     SetLayeredWindowAttributes(m_hwnd, 0, 150, LWA_ALPHA);
     ShowWindow(m_hwnd, SW_SHOW);
@@ -99,6 +102,11 @@ void LockPositionPicker::Finish(bool selected, POINT point)
         DeleteObject(m_reticlePen);
         m_reticlePen = nullptr;
     }
+    if (m_instructionFont)
+    {
+        DeleteObject(m_instructionFont);
+        m_instructionFont = nullptr;
+    }
     SetCursor(LoadCursorW(nullptr, IDC_ARROW));
     if (callback)
         callback(selected, point);
@@ -115,9 +123,12 @@ void LockPositionPicker::Paint(HWND hwnd)
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, RGB(255, 255, 255));
     RECT instruction = client;
-    instruction.top += 28;
+    instruction.top += mouse_lock::ScaleForDpi(28, mouse_lock::GetWindowDpi(hwnd));
+    HGDIOBJ oldFont = m_instructionFont ? SelectObject(dc, m_instructionFont) : nullptr;
     DrawTextW(dc, L"移动准星到目标位置并单击确认，按 Esc 取消",
         -1, &instruction, DT_CENTER | DT_TOP | DT_SINGLELINE);
+    if (oldFont)
+        SelectObject(dc, oldFont);
 
     POINT cursor{};
     bool hasCursor = m_hasCursorClientPosition;

@@ -1,5 +1,6 @@
 // 鼠标锁定核心实现。
 #include "locker.h"
+#include "clip_policy.h"
 #include "logger.h"
 #include "error_helpers.h"
 #include "constants.h"
@@ -37,12 +38,6 @@ namespace
         return list;
     }
 
-    bool SameRect(const RECT& a, const RECT& b)
-    {
-        return a.left == b.left && a.top == b.top &&
-               a.right == b.right && a.bottom == b.bottom;
-    }
-
     bool IsMouseButtonDown()
     {
         constexpr int buttons[] = {
@@ -59,7 +54,24 @@ namespace
     bool IsClipCursorSetTo(const RECT& expected)
     {
         RECT current{};
-        return GetClipCursor(&current) && SameRect(current, expected);
+        return GetClipCursor(&current) && mouse_lock::SameRect(current, expected);
+    }
+
+    RECT GetVirtualScreenRect()
+    {
+        int x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        int h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        return RECT{ x, y, x + w, y + h };
+    }
+
+    bool ShouldUpdateScreenBoundsClip(const RECT& lockedRect, RECT& targetOut)
+    {
+        RECT current{};
+        const bool hasCurrent = GetClipCursor(&current) != FALSE;
+        return mouse_lock::ResolveScreenBoundsClipTarget(
+            lockedRect, current, hasCurrent, GetVirtualScreenRect(), targetOut);
     }
 }
 
@@ -107,7 +119,7 @@ bool Locker::LockToScreenAt(int x, int y, LockMode mode,
         if (m_locked && m_lockMode == mode &&
             (mode != LockMode::Custom ||
                 (m_lockPoint.x == point.x && m_lockPoint.y == point.y)) &&
-            SameRect(m_lockedRect, rect) &&
+            mouse_lock::SameRect(m_lockedRect, rect) &&
             IsClipCursorSetTo(rect))
             return true;
 
@@ -117,13 +129,22 @@ bool Locker::LockToScreenAt(int x, int y, LockMode mode,
 
     // Reapplying the same clip rectangle is observable by some applications
     // as cursor activity. Keep a stable lock stable across timer/event ticks.
-    if (mode == LockMode::ScreenBounds && m_locked &&
-        m_lockMode == LockMode::ScreenBounds && SameRect(m_lockedRect, rect) &&
-        IsClipCursorSetTo(rect))
-        return true;
+    if (mode == LockMode::ScreenBounds)
+    {
+        RECT clipTarget = rect;
+        const bool needClipUpdate = ShouldUpdateScreenBoundsClip(rect, clipTarget);
+        if (m_locked && m_lockMode == LockMode::ScreenBounds &&
+            mouse_lock::SameRect(m_lockedRect, rect) && !needClipUpdate)
+            return true;
 
-    if (!CheckWin32(ClipCursor(&rect), L"ClipCursor"))
-        return false;
+        if (needClipUpdate && !CheckWin32(ClipCursor(&clipTarget), L"ClipCursor"))
+            return false;
+    }
+    else
+    {
+        if (!CheckWin32(ClipCursor(&rect), L"ClipCursor"))
+            return false;
+    }
 
     m_lockedRect = rect;
     m_locked = true;
@@ -189,7 +210,10 @@ void Locker::Revalidate(bool forceCursorCorrection, const POINT* observedCursor)
 
     bool inside = cursor.x >= m_lockedRect.left && cursor.x < m_lockedRect.right &&
         cursor.y >= m_lockedRect.top && cursor.y < m_lockedRect.bottom;
-    bool clipChanged = !IsClipCursorSetTo(m_lockedRect);
+    RECT clipTarget = m_lockedRect;
+    bool clipChanged = (m_lockMode == LockMode::ScreenBounds)
+        ? ShouldUpdateScreenBoundsClip(m_lockedRect, clipTarget)
+        : !IsClipCursorSetTo(m_lockedRect);
     if (inside && !clipChanged)
         return;
 
@@ -210,6 +234,6 @@ void Locker::Revalidate(bool forceCursorCorrection, const POINT* observedCursor)
 
     // 区域被外部程序清除或替换时重新应用；只有区域实际变化才调用。
     if (clipChanged &&
-        !CheckWin32Warn(ClipCursor(&m_lockedRect), L"Revalidate: ClipCursor"))
+        !CheckWin32Warn(ClipCursor(&clipTarget), L"Revalidate: ClipCursor"))
         return;
 }
